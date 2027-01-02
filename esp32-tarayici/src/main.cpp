@@ -1,13 +1,32 @@
 // ESP32-2432S028 (CYD) WiFi + BLE + klasik Bluetooth tarayici.
-// Yalnizca cevredeki yayinlari listeler; hicbir cihaza baglanmaz.
+// Cevredeki yayinlari listeler; asagida KENDI yazdigin aglara/cihazlara
+// bulununca otomatik baglanir. Baskasina ait aglara baglanmaya veya
+// sifre/PIN bulmaya calismaz.
 #include <Arduino.h>
 #include <TFT_eSPI.h>
 #include <WiFi.h>
-#include <esp32-hal-bt.h>
+#include <BluetoothSerial.h>
 #include <esp_bt_device.h>
-#include <esp_bt_main.h>
 #include <esp_gap_ble_api.h>
 #include <esp_gap_bt_api.h>
+
+// ---- BURAYI KENDINE GORE DOLDUR -------------------------------------
+// Tarayici listede bu SSID'yi gorunce bu sifreyle otomatik baglanir.
+// Acik (sifresiz) ag icin password yerine "" yaz.
+struct WifiCred { const char *ssid; const char *password; };
+static const WifiCred KNOWN_WIFI[] = {
+  {"AGININ_ADI", "AGIN_SIFRESI"},
+  // {"Ikinci_Agim", "ikinciSifre"},
+};
+
+// Tarayici listede bu isimde bir klasik Bluetooth (SPP) cihazi gorunce
+// eslestirmeyi dener. Yalnizca SPP destekleyen cihazlarda (ör. bazi OBD
+// adaptorleri, seri modulleri) calisir; cogu kulaklik/hoparlor A2DP
+// kullandigindan bu sekilde baglanmaz.
+static const char *KNOWN_BT_DEVICES[] = {
+  "CIHAZ_ADI",
+};
+// ----------------------------------------------------------------------
 
 // Dokunma ters calisirsa bunlari true yap.
 constexpr bool TOUCH_FLIP_X = false;
@@ -37,11 +56,18 @@ static DeviceList wifiList, bleList, btList;
 static portMUX_TYPE listMux = portMUX_INITIALIZER_UNLOCKED;  // BT geri cagrilari ayri gorevde
 
 static TFT_eSPI tft;
+static BluetoothSerial SerialBT;
 static Tab tab = TAB_WIFI;
 static int page = 0;
 static bool scanning = false;
 static volatile bool btScanDone = false;
 static unsigned long scanStarted = 0;
+
+enum ConnState { CONN_NONE, CONN_TRYING, CONN_OK, CONN_FAIL };
+static ConnState wifiConnState = CONN_NONE;
+static ConnState btConnState = CONN_NONE;
+static char connLabel[33] = "";
+static unsigned long btConnTried = 0;
 
 constexpr int TAB_H = 30, BAR_Y = 208, ROW_H = 22, ROWS = 7;
 
@@ -237,6 +263,56 @@ static void draw() {
     button(200, BAR_Y, 60, 32, "<", TFT_DARKGREY);
     button(260, BAR_Y, 60, 32, ">", TFT_DARKGREY);
   }
+
+  // Alt satir: otomatik baglanma durumu (bilinen ag/cihaz varsa).
+  ConnState cs = tab == TAB_BT ? btConnState : tab == TAB_WIFI ? wifiConnState : CONN_NONE;
+  if (cs != CONN_NONE) {
+    const char *msg = cs == CONN_TRYING ? "Baglaniyor: " : cs == CONN_OK ? "Baglandi: " : "Baglanamadi: ";
+    uint16_t col = cs == CONN_OK ? TFT_GREEN : cs == CONN_FAIL ? TFT_RED : TFT_YELLOW;
+    char line[56];
+    if (cs == CONN_OK && tab == TAB_WIFI) {
+      snprintf(line, sizeof line, "%s%s (%s)", msg, connLabel, WiFi.localIP().toString().c_str());
+    } else {
+      snprintf(line, sizeof line, "%s%s", msg, connLabel);
+    }
+    tft.fillRect(0, BAR_Y - 20, 320, 18, TFT_BLACK);
+    tft.setTextColor(col, TFT_BLACK);
+    tft.drawString(line, 4, BAR_Y - 18, 1);
+  }
+}
+
+// Taranan WiFi listesinde bilinen bir ag varsa, sifresiyle baglanmayi dener.
+static void tryAutoConnectWifi() {
+  if (wifiConnState == CONN_TRYING || WiFi.status() == WL_CONNECTED) return;
+  for (int i = 0; i < wifiList.count; i++) {
+    for (auto &k : KNOWN_WIFI) {
+      if (!k.ssid[0] || strcmp(wifiList.items[i].name, k.ssid) != 0) continue;
+      Serial.printf("Biliniyor, baglaniliyor: %s\n", k.ssid);
+      strlcpy(connLabel, k.ssid, sizeof connLabel);
+      wifiConnState = CONN_TRYING;
+      WiFi.begin(k.ssid, k.password[0] ? k.password : nullptr);
+      return;
+    }
+  }
+}
+
+// Taranan klasik Bluetooth listesinde bilinen bir cihaz varsa SPP baglantisi dener.
+// Yalnizca seri port (SPP) profili destekleyen cihazlarda calisir.
+static void tryAutoConnectBt() {
+  if (btConnState == CONN_TRYING || SerialBT.connected()) return;
+  for (int i = 0; i < btList.count; i++) {
+    for (const char *name : KNOWN_BT_DEVICES) {
+      if (!name[0] || strcmp(btList.items[i].name, name) != 0) continue;
+      Serial.printf("Biliniyor, eslestiriliyor: %s\n", name);
+      strlcpy(connLabel, name, sizeof connLabel);
+      btConnState = CONN_TRYING;
+      btConnTried = millis();
+      uint8_t addr[6];
+      memcpy(addr, btList.items[i].addr, 6);
+      SerialBT.connect(addr);  // geri donusu loop() icinde kontrol edilir
+      return;
+    }
+  }
 }
 
 // Ayni anda tek tarama: WiFi ve Bluetooth ayni anteni paylasir.
@@ -279,10 +355,12 @@ static void finishScanIfDone() {
       }
       WiFi.scanDelete();
       done = true;
+      tryAutoConnectWifi();
     } else if (n == WIFI_SCAN_FAILED) {
       done = true;
     }
   }
+  if (tab == TAB_BT && done) tryAutoConnectBt();
   if (done || millis() - scanStarted > 20000) {
     scanning = false;
     draw();
@@ -299,7 +377,9 @@ static void selectTab(Tab next) {
 }
 
 static void initBluetooth() {
-  if (!btStartMode(BT_MODE_BTDM) || esp_bluedroid_init() != ESP_OK || esp_bluedroid_enable() != ESP_OK) {
+  // SerialBT.begin() hem klasik hem BLE denetleyicisini (BTDM) baslatir;
+  // SPP baglantisini da bu nesne uzerinden kuracagiz.
+  if (!SerialBT.begin("ESP32-Tarayici")) {
     Serial.println("Bluetooth baslatilamadi");
     return;
   }
@@ -360,6 +440,28 @@ void loop() {
   bool boot = digitalRead(BOOT_BTN) == LOW;
   if (boot && !bootWas) selectTab((Tab)((tab + 1) % TAB_COUNT));
   bootWas = boot;
+
+  // WiFi baglanti sonucunu izle.
+  if (wifiConnState == CONN_TRYING) {
+    wl_status_t s = WiFi.status();
+    if (s == WL_CONNECTED) {
+      wifiConnState = CONN_OK;
+      if (tab == TAB_WIFI) draw();
+    } else if (s == WL_CONNECT_FAILED || s == WL_NO_SSID_AVAIL || s == WL_DISCONNECTED) {
+      wifiConnState = CONN_FAIL;
+      if (tab == TAB_WIFI) draw();
+    }
+  }
+  // BT SPP baglanti sonucunu izle (connect() engelleyici calisir, sonuc burada okunur).
+  if (btConnState == CONN_TRYING) {
+    if (SerialBT.connected()) {
+      btConnState = CONN_OK;
+      if (tab == TAB_BT) draw();
+    } else if (millis() - btConnTried > 12000) {
+      btConnState = CONN_FAIL;
+      if (tab == TAB_BT) draw();
+    }
+  }
 
   finishScanIfDone();
   delay(30);

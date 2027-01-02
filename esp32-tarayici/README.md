@@ -15,6 +15,19 @@ Yalnızca çevredeki yayınları listeler, hiçbir cihaza bağlanmaz.
 - **BOOT** düğmesi de sekme değiştirir (dokunma ayarı bozuksa).
 - Tarama sürerken sekme değişmez. Her listede en fazla 40 cihaz tutulur.
 
+## Otomatik bağlanma
+
+`src/main.cpp` dosyasının başındaki `KNOWN_WIFI` ve `KNOWN_BT_DEVICES` listelerine
+kendi ağının adını/şifresini veya Bluetooth cihazının adını yaz. Tarayıcı o
+ağı/cihazı listede görünce otomatik bağlanmayı dener ve alt satırda durumu
+("Bağlanıyor… / Bağlandı / Bağlanamadı") gösterir.
+
+- Yalnızca buraya kendin yazdığın ağ/cihazlara bağlanır, başka hiçbirine dokunmaz.
+- Şifre veya PIN aramaz/kırmaya çalışmaz — kendi şifreni kendin yazarsın.
+- Bluetooth bağlantısı klasik SPP (seri port) profilini kullanır. Çoğu kulaklık/
+  hoparlör A2DP kullandığından bu yöntemle bağlanmaz; OBD adaptörü veya seri
+  modül gibi SPP destekleyen cihazlarda işe yarar.
+
 ## Ekran sürümü
 
 | Ortam | Kart |
