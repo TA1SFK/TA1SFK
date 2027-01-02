@@ -9,6 +9,8 @@
 #include <esp_bt_device.h>
 #include <esp_gap_ble_api.h>
 #include <esp_gap_bt_api.h>
+#include "lwip/netif.h"
+#include "lwip/etharp.h"
 
 // ---- BURAYI KENDINE GORE DOLDUR -------------------------------------
 // Tarayici listede bu SSID'yi gorunce bu sifreyle otomatik baglanir.
@@ -35,8 +37,8 @@ constexpr bool TOUCH_FLIP_Y = false;
 constexpr int T_CLK = 25, T_MOSI = 32, T_MISO = 39, T_CS = 33;
 constexpr int BOOT_BTN = 0;
 
-enum Tab { TAB_WIFI, TAB_CHANNEL, TAB_BLE, TAB_BT, TAB_COUNT };
-const char *TAB_NAMES[TAB_COUNT] = {"WiFi", "Kanal", "BLE", "BT"};
+enum Tab { TAB_WIFI, TAB_CHANNEL, TAB_BLE, TAB_BT, TAB_LAN, TAB_COUNT };
+const char *TAB_NAMES[TAB_COUNT] = {"WiFi", "Kanal", "BLE", "BT", "Ag"};
 
 struct Device {
   char name[33];
@@ -69,7 +71,83 @@ static ConnState btConnState = CONN_NONE;
 static char connLabel[33] = "";
 static unsigned long btConnTried = 0;
 
+// Yerel ag (LAN) tarama: baglandigin agdaki cihazlarin IP ve MAC adresi.
+// Cihaz adi genelde bulunamaz; onun yerine MAC'ten kucuk bir listeyle
+// uretici tahmini yapilir (tam IEEE OUI veritabani degildir).
+struct LanDevice {
+  uint32_t ip;
+  uint8_t mac[6];
+};
+constexpr int MAX_LAN = 80;
+static LanDevice lanList[MAX_LAN];
+static int lanCount = 0;
+
+struct OuiEntry { uint8_t p0, p1, p2; const char *vendor; };
+static const OuiEntry OUI_TABLE[] = {
+  {0x24, 0x0A, 0xC4, "Espressif"}, {0x30, 0xAE, 0xA4, "Espressif"},
+  {0x84, 0xCC, 0xA8, "Espressif"}, {0xAC, 0x67, 0xB2, "Espressif"},
+  {0xB8, 0x27, 0xEB, "Raspberry Pi"}, {0xDC, 0xA6, 0x32, "Raspberry Pi"}, {0xE4, 0x5F, 0x01, "Raspberry Pi"},
+  {0x3C, 0x06, 0x30, "Apple"}, {0xA4, 0x83, 0xE7, "Apple"}, {0xF0, 0x18, 0x98, "Apple"}, {0x68, 0x96, 0x7B, "Apple"},
+  {0x5C, 0x0A, 0x5B, "Samsung"}, {0x8C, 0x71, 0xF8, "Samsung"}, {0xC8, 0x14, 0x79, "Samsung"},
+  {0x78, 0x11, 0xDC, "Xiaomi"}, {0x64, 0xB4, 0x73, "Xiaomi"},
+  {0x50, 0xC7, 0xBF, "TP-Link"}, {0xC4, 0x6E, 0x1F, "TP-Link"},
+  {0xFC, 0x65, 0xDE, "Amazon"}, {0x74, 0xC2, 0x46, "Amazon"},
+  {0x3C, 0x97, 0x0E, "Intel"}, {0x00, 0x1B, 0x63, "Apple"},
+};
+
+static const char *vendorFor(const uint8_t *mac) {
+  for (auto &e : OUI_TABLE)
+    if (mac[0] == e.p0 && mac[1] == e.p1 && mac[2] == e.p2) return e.vendor;
+  return "Bilinmiyor";
+}
+
+// st1 (WiFi istasyon) lwIP arayuzunu kendi IP adresimizle eslestirerek buluruz.
+static struct netif *findStaNetif() {
+  uint32_t myIp = (uint32_t)WiFi.localIP();
+  if (!myIp) return nullptr;
+  for (struct netif *n = netif_list; n; n = n->next)
+    if (netif_ip4_addr(n)->addr == myIp) return n;
+  return nullptr;
+}
+
+// Alt agdaki (en fazla 512 adres) cihazlara ARP istegi gonderip cevap verenleri toplar.
+static void scanLan() {
+  lanCount = 0;
+  struct netif *nif = findStaNetif();
+  if (!nif) return;
+  uint32_t ip = (uint32_t)WiFi.localIP();
+  uint32_t mask = (uint32_t)WiFi.subnetMask();
+  uint32_t network = ip & mask;
+  uint32_t broadcast = network | ~mask;
+  uint32_t first = ntohl(network) + 1, last = ntohl(broadcast) - 1;
+  if (last < first) return;
+  if (last - first > 511) last = first + 511;  // buyuk aglarda tarama suresini sinirla
+
+  for (uint32_t h = first; h <= last; h++) {
+    ip4_addr_t target;
+    target.addr = htonl(h);
+    if (target.addr != ip) etharp_request(nif, &target);
+    if ((h - first) % 16 == 15) delay(2);  // ARP istek dalgasini yumusat
+  }
+  delay(700);  // cevaplarin gelmesini bekle
+
+  for (uint32_t h = first; h <= last && lanCount < MAX_LAN; h++) {
+    ip4_addr_t target;
+    target.addr = htonl(h);
+    if (target.addr == ip) continue;
+    struct eth_addr *ethRet;
+    const ip4_addr_t *ipRet;
+    if (etharp_find_addr(nif, &target, &ethRet, &ipRet) >= 0) {
+      LanDevice &d = lanList[lanCount++];
+      d.ip = target.addr;
+      memcpy(d.mac, ethRet->addr, 6);
+    }
+  }
+  Serial.printf("LAN tarama: %d cihaz\n", lanCount);
+}
+
 constexpr int TAB_H = 30, BAR_Y = 208, ROW_H = 22, ROWS = 7;
+constexpr int TAB_W = 320 / TAB_COUNT;
 
 // Yazi tipinde olmayan karakterler '?' olur.
 static void copyName(char *dst, const uint8_t *src, size_t len) {
@@ -246,17 +324,39 @@ static void drawChannels(const DeviceList &list) {
   }
 }
 
+// LAN tarama sonucunu IP / MAC / tahmini uretici olarak listeler.
+static void drawLan() {
+  int pages = max(1, (lanCount + ROWS - 1) / ROWS);
+  page = constrain(page, 0, pages - 1);
+  if (!lanCount) {
+    tft.setTextColor(TFT_LIGHTGREY, TFT_BLACK);
+    tft.drawString("WiFi'ye baglaninca burada listelenir", 4, 44, 1);
+  }
+  for (int r = 0; r < ROWS && page * ROWS + r < lanCount; r++) {
+    const LanDevice &d = lanList[page * ROWS + r];
+    int y = TAB_H + 3 + r * ROW_H;
+    IPAddress ip(d.ip);
+    char line[64];
+    snprintf(line, sizeof line, "%-15s %02X:%02X:%02X:%02X:%02X:%02X  %s",
+             ip.toString().c_str(), d.mac[0], d.mac[1], d.mac[2], d.mac[3], d.mac[4], d.mac[5],
+             vendorFor(d.mac));
+    tft.setTextColor(TFT_WHITE, TFT_BLACK);
+    tft.drawString(line, 4, y + 4, 1);
+  }
+}
+
 static void draw() {
   static DeviceList view;
   view = snapshot(tab == TAB_BLE ? bleList : tab == TAB_BT ? btList : wifiList);
   tft.fillScreen(TFT_BLACK);
   for (int i = 0; i < TAB_COUNT; i++)
-    button(i * 80, 0, 80, TAB_H, TAB_NAMES[i], i == tab ? TFT_BLUE : TFT_DARKGREY);
+    button(i * TAB_W, 0, TAB_W, TAB_H, TAB_NAMES[i], i == tab ? TFT_BLUE : TFT_DARKGREY);
   if (tab == TAB_CHANNEL) drawChannels(view);
+  else if (tab == TAB_LAN) drawLan();
   else drawList(view);
 
   char status[24];
-  snprintf(status, sizeof status, "%d adet", view.count);
+  snprintf(status, sizeof status, "%d adet", tab == TAB_LAN ? lanCount : view.count);
   button(0, BAR_Y, 110, 32, scanning ? "Taraniyor..." : "TARA", scanning ? TFT_MAROON : TFT_DARKGREEN);
   button(110, BAR_Y, 90, 32, status, TFT_BLACK);
   if (tab != TAB_CHANNEL) {
@@ -371,8 +471,12 @@ static void selectTab(Tab next) {
   if (scanning) return;  // tarama bitmeden sekme degismez
   tab = next;
   page = 0;
-  const DeviceList &l = tab == TAB_BLE ? bleList : tab == TAB_BT ? btList : wifiList;
-  if (!l.count) startScan();
+  if (tab == TAB_LAN) {
+    if (!lanCount) scanLan();
+  } else {
+    const DeviceList &l = tab == TAB_BLE ? bleList : tab == TAB_BT ? btList : wifiList;
+    if (!l.count) startScan();
+  }
   draw();
 }
 
@@ -423,10 +527,11 @@ void loop() {
   bool down = getTouch(x, y);
   if (down && !wasDown) {
     if (y < TAB_H + 8) {
-      selectTab((Tab)(x / 80));
+      selectTab((Tab)(x / TAB_W));
     } else if (y >= BAR_Y - 8) {
       if (x < 110) {
-        startScan();
+        if (tab == TAB_LAN) scanLan();
+        else startScan();
         draw();
       } else if (x >= 200 && tab != TAB_CHANNEL) {
         page += x < 260 ? -1 : 1;
@@ -446,7 +551,8 @@ void loop() {
     wl_status_t s = WiFi.status();
     if (s == WL_CONNECTED) {
       wifiConnState = CONN_OK;
-      if (tab == TAB_WIFI) draw();
+      scanLan();  // baglanir baglanmaz agdaki cihazlari tara
+      if (tab == TAB_WIFI || tab == TAB_LAN) draw();
     } else if (s == WL_CONNECT_FAILED || s == WL_NO_SSID_AVAIL || s == WL_DISCONNECTED) {
       wifiConnState = CONN_FAIL;
       if (tab == TAB_WIFI) draw();

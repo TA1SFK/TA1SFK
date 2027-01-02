@@ -28,6 +28,19 @@ ağı/cihazı listede görünce otomatik bağlanmayı dener ve alt satırda duru
   hoparlör A2DP kullandığından bu yöntemle bağlanmaz; OBD adaptörü veya seri
   modül gibi SPP destekleyen cihazlarda işe yarar.
 
+## Ağ (LAN) sekmesi
+
+Bilinen bir WiFi ağına bağlanınca tarayıcı otomatik olarak o ağdaki cihazları
+ARP ile tarar ve **Ağ** sekmesinde IP adresi, MAC adresi ve (varsa) tahmini
+üretici adını listeler.
+
+- Cihazın gerçek adını (ör. "Ahmet'in telefonu") bulmak genelde mümkün değil;
+  bunun yerine MAC adresinin ilk 3 baytından (OUI) küçük bir listeyle üretici
+  tahmini yapılır. Bu liste tam IEEE OUI veritabanı değildir, çoğu cihaz
+  "Bilinmiyor" görünür.
+- Yalnızca /24 (ve daha büyük ağlarda ilk 512 adres) taranır.
+- **TARA** düğmesiyle bu sekmede yeniden tarama yapılabilir.
+
 ## Ekran sürümü
 
 | Ortam | Kart |
